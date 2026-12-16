@@ -1,0 +1,127 @@
+name: ZimaOS Release
+
+on:
+  push:
+    tags:
+      - 'v*-zimaos.*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release version tag (e.g. v0.1.0-zimaos.1)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zimaos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  OSS_REGION: oss-cn-shanghai
+  OSS_BUCKET: casaos
+
+jobs:
+  release:
+    name: Build and publish ZimaOS archives
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            version="${{ inputs.release_tag }}"
+          else
+            version="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-zimaos\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid ZimaOS release tag: ${version}" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Run Go unit tests
+        run: go test ./...
+
+      - name: Build and package Linux archives
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            stage="$(mktemp -d)"
+            mkdir -p "${stage}/build/sysroot/usr/bin"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build \
+              -trimpath \
+              -buildvcs=false \
+              -ldflags "-s -w -X github.com/runui/oci-mirror-proxy/internal/cli.version=${RELEASE_VERSION}" \
+              -o "${stage}/build/sysroot/usr/bin/oci-mirror-proxy" \
+              ./cmd/oci-mirror-proxy
+            archive="linux-${arch}-oci-mirror-proxy-${RELEASE_VERSION}.tar.gz"
+            tar -C "${stage}" -czf "dist/${archive}" build
+            rm -rf "${stage}"
+          done
+          (cd dist && sha256sum linux-*-oci-mirror-proxy-"${RELEASE_VERSION}".tar.gz > checksums.txt)
+          ls -lh dist/
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${RELEASE_TAG}" > /dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" \
+              --verify-tag \
+              --title "${RELEASE_TAG}" \
+              --generate-notes \
+              --prerelease
+          fi
+          gh release upload "${RELEASE_TAG}" dist/*.tar.gz dist/checksums.txt --clobber
+
+      - name: Upload archives and checksums to OSS
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: IceWhaleTech/oss-action@v1.0.4
+        with:
+          key-id: ${{ secrets.OSS_KEY_ID }}
+          key-secret: ${{ secrets.OSS_KEY_SECRET }}
+          region: ${{ env.OSS_REGION }}
+          bucket: ${{ env.OSS_BUCKET }}
+          timeout: 3000
+          show-progress: true
+          assets: |
+            dist/checksums.txt:/${{ github.repository }}/releases/download/${{ steps.meta.outputs.version }}/checksums.txt
+            dist/linux-amd64-oci-mirror-proxy-${{ steps.meta.outputs.version }}.tar.gz:/${{ github.repository }}/releases/download/${{ steps.meta.outputs.version }}/linux-amd64-oci-mirror-proxy-${{ steps.meta.outputs.version }}.tar.gz
+            dist/linux-arm64-oci-mirror-proxy-${{ steps.meta.outputs.version }}.tar.gz:/${{ github.repository }}/releases/download/${{ steps.meta.outputs.version }}/linux-arm64-oci-mirror-proxy-${{ steps.meta.outputs.version }}.tar.gz
+
+      - name: Report component release to ZimaOS E2E
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && vars.E2E_PLATFORM_URL != '' }}
+        uses: IceWhaleTech/github/actions/report-component-release@component-release-v1.0.1
+        with:
+          platform-url: ${{ vars.E2E_PLATFORM_URL }}
+          publish-token: ${{ secrets.E2E_OS_COMPONENT_TOKEN }}
+          package: oci-mirror-proxy
+          version: ${{ steps.meta.outputs.version }}
+          source-ref: ${{ steps.meta.outputs.sha }}
